@@ -9,6 +9,52 @@ from docling_core.types.doc.page import BoundingRectangle
 CLIPPED_ORIENTATIONS = [0, 90, 180, 270]
 
 
+def rotate_bounding_rectangle(
+    rect: BoundingRectangle, angle: int, im_size: tuple[int, int]
+) -> BoundingRectangle:
+    """Rotate a bounding rectangle by a quarter-turn multiple in TOPLEFT coordinates.
+
+    Maps coordinates from an image rotated by ``-angle`` degrees back onto an
+    image of size ``im_size = (width, height)``.
+    """
+    rect = rect.to_top_left_origin(im_size[1])
+    im_w, im_h = im_size
+    angle = angle % 360
+    if angle == 0:
+        return rect.model_copy()
+
+    corners = (
+        (rect.r_x0, rect.r_y0),
+        (rect.r_x1, rect.r_y1),
+        (rect.r_x2, rect.r_y2),
+        (rect.r_x3, rect.r_y3),
+    )
+    if angle == 90:
+        rotated = [(y, im_w - x) for x, y in corners]
+    elif angle == 180:
+        rotated = [(im_w - x, im_h - y) for x, y in corners]
+    elif angle == 270:
+        rotated = [(im_h - y, x) for x, y in corners]
+    else:
+        msg = (
+            f"invalid orientation {angle}, expected values in:"
+            f" {sorted(CLIPPED_ORIENTATIONS)}"
+        )
+        raise ValueError(msg)
+
+    return BoundingRectangle(
+        r_x0=rotated[0][0],
+        r_y0=rotated[0][1],
+        r_x1=rotated[1][0],
+        r_y1=rotated[1][1],
+        r_x2=rotated[2][0],
+        r_y2=rotated[2][1],
+        r_x3=rotated[3][0],
+        r_y3=rotated[3][1],
+        coord_origin=CoordOrigin.TOPLEFT,
+    )
+
+
 def rotate_bounding_box(
     bbox: BoundingBox, angle: int, im_size: Tuple[int, int]
 ) -> BoundingRectangle:
@@ -16,68 +62,24 @@ def rotate_bounding_box(
     # Bounding rectangle start with r_0 at the bottom left whatever the
     # coordinate system. Then other corners are found rotating counterclockwise
     bbox = bbox.to_top_left_origin(im_size[1])
-    left, top, width, height = bbox.l, bbox.t, bbox.width, bbox.height
-    im_w, im_h = im_size
-    angle = angle % 360
-    if angle == 0:
-        return BoundingRectangle.from_bounding_box(bbox)
-    elif angle == 90:
-        r_x0 = top + height
-        r_y0 = im_w - left
-        r_x1 = r_x0
-        r_y1 = r_y0 - width
-        r_x2 = r_x1 - height
-        r_y2 = r_y1
-        r_x3 = r_x2
-        r_y3 = r_y0
-    elif angle == 180:
-        r_x0 = im_w - left
-        r_y0 = im_h - (top + height)
-        r_x1 = r_x0 - width
-        r_y1 = r_y0
-        r_x2 = r_x1
-        r_y2 = r_y1 + height
-        r_x3 = r_x0
-        r_y3 = r_y2
-    elif angle == 270:
-        r_x0 = im_h - (top + height)
-        r_y0 = left
-        r_x1 = r_x0
-        r_y1 = r_y0 + width
-        r_x2 = r_x1 + height
-        r_y2 = r_y1
-        r_x3 = r_x2
-        r_y3 = r_y0
-    else:
-        msg = (
-            f"invalid orientation {angle}, expected values in:"
-            f" {sorted(CLIPPED_ORIENTATIONS)}"
-        )
-        raise ValueError(msg)
-    rectangle = BoundingRectangle(
-        r_x0=r_x0,
-        r_y0=r_y0,
-        r_x1=r_x1,
-        r_y1=r_y1,
-        r_x2=r_x2,
-        r_y2=r_y2,
-        r_x3=r_x3,
-        r_y3=r_y3,
-        coord_origin=CoordOrigin.TOPLEFT,
+    return rotate_bounding_rectangle(
+        BoundingRectangle.from_bounding_box(bbox), angle=angle, im_size=im_size
     )
-    return rectangle
 
 
 def ocr_box_to_bounding_rectangle(
-    bbox: BoundingBox,
+    bbox: BoundingBox | BoundingRectangle,
     *,
     original_offset: Optional[BoundingBox] = None,
     scale: float,
     orientation: int,
     im_size: Tuple[int, int],
 ) -> BoundingRectangle:
-    # box is in the top, left, height, width format, top left coordinates
-    rect = rotate_bounding_box(bbox, angle=orientation, im_size=im_size)
+    # Map a detected box or oriented rectangle back to unscaled page coordinates
+    if isinstance(bbox, BoundingRectangle):
+        rect = rotate_bounding_rectangle(bbox, angle=orientation, im_size=im_size)
+    else:
+        rect = rotate_bounding_box(bbox, angle=orientation, im_size=im_size)
     rect = BoundingRectangle(
         r_x0=rect.r_x0 / scale,
         r_y0=rect.r_y0 / scale,
@@ -93,13 +95,12 @@ def ocr_box_to_bounding_rectangle(
         if original_offset.coord_origin is not CoordOrigin.TOPLEFT:
             msg = f"expected coordinate origin to be {CoordOrigin.TOPLEFT.value}"
             raise ValueError(msg)
-        if original_offset is not None:
-            rect.r_x0 += original_offset.l
-            rect.r_x1 += original_offset.l
-            rect.r_x2 += original_offset.l
-            rect.r_x3 += original_offset.l
-            rect.r_y0 += original_offset.t
-            rect.r_y1 += original_offset.t
-            rect.r_y2 += original_offset.t
-            rect.r_y3 += original_offset.t
+        rect.r_x0 += original_offset.l
+        rect.r_x1 += original_offset.l
+        rect.r_x2 += original_offset.l
+        rect.r_x3 += original_offset.l
+        rect.r_y0 += original_offset.t
+        rect.r_y1 += original_offset.t
+        rect.r_y2 += original_offset.t
+        rect.r_y3 += original_offset.t
     return rect

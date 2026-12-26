@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import logging
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -9,8 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Type, get_args
 
 import numpy
-from docling_core.types.doc import BoundingBox, CoordOrigin
-from docling_core.types.doc.page import TextCell
+from docling_core.types.doc import CoordOrigin
+from docling_core.types.doc.page import BoundingRectangle, TextCell
 from PIL import Image
 
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
@@ -64,8 +65,44 @@ _RAPIDOCR_BACKENDS: frozenset[str] = frozenset(get_args(RapidOcrBackend))
 _ORIENTATION_CONFIDENCE_SCORE = 0.8
 _ORIENTATION_MIN_LINES = 3
 
+# RapidOCR's get_rotate_crop_image rotates line crops with height / width >= 1.5
+# by 90 degrees counter-clockwise before recognition.
+_VERTICAL_CROP_ASPECT_RATIO = 1.5
+
 # A line read by RapidOCR: its box as four corner points, its text and its score
 _OcrLine = tuple[list[list[float]], str, float]
+
+
+def _quad_to_bounding_rectangle(quad: list[list[float]]) -> BoundingRectangle:
+    """Convert a RapidOCR 4-point clockwise quadrilateral to a BoundingRectangle."""
+    p0, p1, p2, p3 = quad
+    width = max(
+        math.hypot(p1[0] - p0[0], p1[1] - p0[1]),
+        math.hypot(p2[0] - p3[0], p2[1] - p3[1]),
+    )
+    height = max(
+        math.hypot(p3[0] - p0[0], p3[1] - p0[1]),
+        math.hypot(p2[0] - p1[0], p2[1] - p1[1]),
+    )
+    # RapidOCR turns tall crops 90 degrees counter-clockwise before recognition
+    # and does not return the per-line classifier flip, so align the rectangle
+    # along the long axis matching that quarter turn (angle_360 == 270).
+    if height > 0 and height >= _VERTICAL_CROP_ASPECT_RATIO * width:
+        r0, r1, r2, r3 = p0, p3, p2, p1
+    else:
+        r0, r1, r2, r3 = p3, p2, p1, p0
+    return BoundingRectangle(
+        r_x0=r0[0],
+        r_y0=r0[1],
+        r_x1=r1[0],
+        r_y1=r1[1],
+        r_x2=r2[0],
+        r_y2=r2[1],
+        r_x3=r3[0],
+        r_y3=r3[1],
+        coord_origin=CoordOrigin.TOPLEFT,
+    )
+
 
 # Canonical BCP-47 to PP-OCR recognizer codes. The PP-OCRv6 set comes from the
 # installed `rapidocr`; the v4/v5 sets below have no upstream equivalent to read,
@@ -818,17 +855,7 @@ class RapidOcrModel(BaseOcrModel):
                                     confidence=line[2],
                                     from_ocr=True,
                                     rect=ocr_box_to_bounding_rectangle(
-                                        # Corners 0 and 2 of RapidOCR's quadrilateral
-                                        # span the line box
-                                        BoundingBox.from_tuple(
-                                            coord=(
-                                                line[0][0][0],
-                                                line[0][0][1],
-                                                line[0][2][0],
-                                                line[0][2][1],
-                                            ),
-                                            origin=CoordOrigin.TOPLEFT,
-                                        ),
+                                        _quad_to_bounding_rectangle(line[0]),
                                         original_offset=ocr_rect,
                                         scale=self.scale,
                                         orientation=orientation,
